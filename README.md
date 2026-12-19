@@ -46,7 +46,7 @@ operations: \
   *lhs* % *rhs* == remainder \
   *lhs* == *rhs* == 0xFFFFFFFFFFFFFFFF if equal or 0 if not equal \
   *lhs* != *rhs* == 0xFFFFFFFFFFFFFFFF if not equal or 0 if equal \
-  * *expr* == dereference (dereferences an address) \
+  \* *expr* == dereference (dereferences an address) \
   & *identifier* == address of (address of a variable) \
   ! *expr* == bitwise inversion (not) \
   ( *expr* ) == what *expr* evaluates to ( "( .. )" always returns whatever the internal
