@@ -1,0 +1,40 @@
+# Only part made by AI since I have no idea how to program in YAML (or whatever it is called)
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact_name: rahc-linux-x64
+            build_cmd: rustc -O --edition 2024 src/main.rs -o rahc-linux-x64
+          - os: macos-latest
+            artifact_name: rahc-macos-arm64
+            build_cmd: rustc -O --edition 2024 src/main.rs -o rahc-macos-arm64
+          - os: windows-latest
+            artifact_name: rahc-windows-x64.exe
+            build_cmd: rustc -O --edition 2024 -C target-feature=+crt-static src/main.rs -o rahc-windows-x64.exe
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build binary
+        run: ${{ matrix.build_cmd }}
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.artifact_name }}
