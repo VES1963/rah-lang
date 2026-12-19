@@ -58,7 +58,7 @@ Compiler flags: \
   -d = debug flag which outputs all intermediate representations of
        the code as well as outputting the finished assembly next to the program \
   -no_main = in case you don't want the file itself to be considered the **main** function \
-  -- = all other arguments after are passed directly to gcc which is used to assemble and link the finished program \
+  -- = all other arguments after are passed directly to gcc which is used to assemble and link the finished program
 
 
 
