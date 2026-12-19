@@ -87,7 +87,7 @@ mod lexer {
                     out.push(LexerToken { pos, token: LexerTokenEnum::UIntLit(v) });
                     buf.clear();
                 }
-                s => out.push(LexerToken { pos, token: LexerTokenEnum::Ident(std::mem::take(buf)) }),
+                _ => out.push(LexerToken { pos, token: LexerTokenEnum::Ident(std::mem::take(buf)) }),
             }
         }
 
@@ -107,13 +107,13 @@ mod lexer {
                             ';' => out.push(LexerToken { pos, token: LexerTokenEnum::Semi }),
                             '=' => match out.last() {
                                 Some(LexerToken {
-                                         token: token @ (
+                                         token:
                                          LexerTokenEnum::Add |
                                          LexerTokenEnum::Sub |
                                          LexerTokenEnum::Mul |
                                          LexerTokenEnum::Div |
                                          LexerTokenEnum::Eq  |
-                                         LexerTokenEnum::Not ),
+                                         LexerTokenEnum::Not,
                                          ..
                                     }
                                 ) => {
@@ -291,8 +291,10 @@ mod parser {
                         let Some(lhs) = operands.pop() else {
                             return Err("Expected an identifier, found nothing".to_string())
                         };
-                        let lhs @ Expr { pos, expr: ExprEnum::Ident(..) | ExprEnum::Deref(..) } = lhs else {
-                            return Err(format!("Expected an identifier, found {:?}: {:?}", lhs.pos, lhs.expr))
+
+                        let (lhs, pos) = match lhs {
+                            lhs @ Expr { pos, expr: ExprEnum::Ident(..) | ExprEnum::Deref(..) } => (lhs, pos),
+                            _ => return Err(format!("Expected an identifier, found {:?}: {:?}", lhs.pos, lhs.expr)),
                         };
 
                         match op {
@@ -610,7 +612,7 @@ mod parser {
                         };
                         i += 1;
                         if let Some(Stmt { stmt, .. }) = out.last_mut().unwrap().stmts.last() && let StmtEnum::CodeBlock(..) = stmt {
-                            let Stmt { pos, stmt: StmtEnum::CodeBlock(body) } = out.last_mut().unwrap().stmts.pop().unwrap() else {
+                            let Stmt { stmt: StmtEnum::CodeBlock(body), .. } = out.last_mut().unwrap().stmts.pop().unwrap() else {
                                 unreachable!()
                             };
                             out.last_mut().unwrap().stmts.push(Stmt { pos: token.pos, stmt: StmtEnum::Fn { name: name.clone(), id: next_id, r#type: FuncType::Local { code: body }, args: Vec::new() } })
@@ -627,7 +629,7 @@ mod parser {
                         next_id += 1;
                     }
                     LexerTokenEnum::Comma => {
-                        if let Some(Stmt { stmt: StmtEnum::Fn { name, id, r#type, args }, .. }) = out.last_mut().unwrap().stmts.last_mut() {
+                        if let Some(Stmt { stmt: StmtEnum::Fn { args, .. }, .. }) = out.last_mut().unwrap().stmts.last_mut() {
                             let Some(LexerToken { pos, token }) = self.tokens.get(i) else {
                                 return Err("Expected identifier after ',' after function declaration".to_string())
                             };
@@ -740,6 +742,12 @@ mod assembler {
         None,
     }
 
+    #[derive(Debug, Copy, Clone)]
+    pub enum Targets {
+        Aarch64Macos,
+        Aarch64Linux,
+    }
+
     pub struct Assembler<'a> {
         ast: &'a Body,
     }
@@ -749,21 +757,44 @@ mod assembler {
             Self { ast }
         }
 
-        pub fn assemble(&self, r#type: FuncType ) -> Result<String, String> {
+        pub fn assemble(&self, target_arch: Targets, r#type: FuncType ) -> Result<String, String> {
             let mut context = AssemblerContext { vars: Vec::from([Vec::new()]), stack_ptr: Vec::from([0]) };
-            let mut out = match r#type {
-                FuncType::Extern(name) => String::from(format!(concat!(
-                ".global {}\n",
-                ".align 2\n",
-                "{}:\n",
-                "   mov x29, sp\n",
-                ), name, name)),
-                FuncType::Local(name) => String::from(format!(concat!(
-                ".align 2\n",
-                "{}:\n",
-                "   mov x29, sp\n",
-                ), name)),
-                FuncType::None => String::new()
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            let mut out = match target_arch {
+                Targets::Aarch64Macos => match r#type {
+                    FuncType::Extern(name) => String::from(format!(concat!(
+                    ".text\n",
+                    ".global {}\n",
+                    ".align 2\n",
+                    "{}:\n",
+                    "   mov x29, sp\n",
+                    ), name, name)),
+                    FuncType::Local(name) => String::from(format!(concat!(
+                    ".text\n",
+                    ".align 2\n",
+                    "{}:\n",
+                    "   mov x29, sp\n",
+                    ), name)),
+                    FuncType::None => String::new()
+                },
+                Targets::Aarch64Linux => match r#type {
+                    FuncType::Extern(name) => String::from(format!(concat!(
+                    ".text\n",
+                    ".type {}, %func\n",
+                    ".global {}\n",
+                    ".align 2\n",
+                    "{}:\n",
+                    "   mov x29, sp\n",
+                    ), name, name, name)),
+                    FuncType::Local(name) => String::from(format!(concat!(
+                    ".text\n",
+                    ".type {}, %func\n",
+                    ".align 2\n",
+                    "{}:\n",
+                    "   mov x29, sp\n",
+                    ), name, name)),
+                    FuncType::None => String::new()
+                }
             };
             let mut task_stack: Vec<Task<'a>> = self.ast.stmts
                 .iter()
@@ -849,7 +880,12 @@ mod assembler {
                                     task_stack.push(Task::EmitFnStart);
                                     match r#type {
                                         parser::FuncType::Local { .. } => task_stack.push(Task::EmitLabel(name.clone())),
-                                        parser::FuncType::Public { .. } => task_stack.push(Task::EmitLabel(format!(concat!(".global {}\n", "{}"), name, name))),
+                                        parser::FuncType::Public { .. } => task_stack.push(Task::EmitLabel(
+                                            match target_arch {
+                                                Targets::Aarch64Macos => format!(concat!(".global {}\n", "{}"), name, name),
+                                                Targets::Aarch64Linux => format!(concat!(
+                                                "   .type {}, %func\n", ".global {}\n", "{}"), name, name, name),
+                                            })),
                                         _ => unreachable!()
                                     }
                                     task_stack.push(Task::EmitJumpStart(*id));
@@ -860,25 +896,33 @@ mod assembler {
                     }
                     Task::EvalExpr(expr) => match &expr.expr {
                         ExprEnum::IntLit(v) => {
-                            out.push_str(&format!(concat!(
-                            "   // Expr IntLit {}\n",
-                            "   ldr x0, ={}\n",
-                            "   str x0, [sp], #-16\n",
-                            ), v, v))
+                            out.push_str(&match target_arch {
+                                Targets::Aarch64Macos |
+                                Targets::Aarch64Linux => format!(concat!(
+                                "   // Expr IntLit {}\n",
+                                "   ldr x0, ={}\n",
+                                "   str x0, [sp], #-16\n",
+                                ), v, v)
+                            })
                         }
                         ExprEnum::UIntLit(v) => {
-                            out.push_str(&format!(concat!(
-                            "   // Expr UIntLit {}\n",
-                            "   ldr x0, ={}\n",
-                            "   str x0, [sp], #-16\n",
-                            ), v, v))
+                            out.push_str(&match target_arch {
+                                Targets::Aarch64Macos |
+                                Targets::Aarch64Linux => format!(concat!(
+                                "   // Expr UIntLit {}\n",
+                                "   ldr x0, ={}\n",
+                                "   str x0, [sp], #-16\n",
+                                ), v, v)
+                            })
                         }
                         ExprEnum::Ident(name) => {
-                            out.push_str(&format!(concat!(
-                            "   // Expr Ident {}\n",
-                            "   ldr x0, [x29, #{}]\n",
-                            "   str x0, [sp], #-16\n",
-                            ), name, context.base_offset(name)?))
+                            out.push_str(&match target_arch {
+                                Targets::Aarch64Macos |
+                                Targets::Aarch64Linux => format!(concat!(
+                                "   // Expr Ident {}\n",
+                                "   ldr x0, [x29, #{}]\n",
+                                "   str x0, [sp], #-16\n",
+                                ), name, context.base_offset(name)?)})
                         }
                         ExprEnum::Assign { lhs, rhs } => {
                             task_stack.push(Task::EmitAssign);
@@ -928,7 +972,7 @@ mod assembler {
                             task_stack.push(Task::EmitDeref);
                             task_stack.push(Task::EvalExpr(expr));
                         }
-                        ExprEnum::AddrOf(name) => {
+                        ExprEnum::AddrOf(_) => {
                             task_stack.push(Task::EvalAddr(expr));
                         }
                         ExprEnum::FnCall(name, args) => {
@@ -943,283 +987,430 @@ mod assembler {
                         }
                     }
                     Task::EmitExit => {
-                        out.push_str(concat!(
-                        "   // Exit\n",
-                        "   ldr x0, [sp, #16]!\n",
-                        "   mov x16, #1\n",
-                        "   svc #0x80\n",
-                        ));
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos => concat!(
+                            "   // Exit\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   mov x16, #1\n",
+                            "   svc #0x80\n",
+                            ),
+                            Targets::Aarch64Linux => concat!(
+                            "   // Exit\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   mov x8, #93\n",
+                            "   svc #0\n",
+                            )
+                        })
                     }
                     Task::EmitLet(name) => {
-                        out.push_str(&format!("   // Let {name}\n"));
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => format!("   // Let {name}\n")
+                        });
                         context.vars.last_mut().ok_or("No scope found")?.push(StackVal { name, base_offset: -(*context.stack_ptr.last().ok_or("No stack found")? as isize) });
                         *(context.stack_ptr.last_mut().ok_or("No stack found")?) += 16;
                     }
                     Task::EvalAddr(expr) => {
                         match &expr.expr {
                             ExprEnum::Ident(name) => {
-                                out.push_str(&format!(concat!(
-                                "   // Eval Addr {}\n",
-                                "   ldr x0, ={}\n",
-                                "   add x0, x0, x29\n",
-                                "   str x0, [sp], #-16\n",
-                                ), name, context.base_offset(name)?))
+                                out.push_str(&match target_arch {
+                                    Targets::Aarch64Macos |
+                                    Targets::Aarch64Linux => format!(concat!(
+                                    "   // Eval Addr {}\n",
+                                    "   ldr x0, ={}\n",
+                                    "   add x0, x0, x29\n",
+                                    "   str x0, [sp], #-16\n",
+                                    ), name, context.base_offset(name)?)
+                                })
                             }
                             ExprEnum::Deref(expr) => task_stack.push(Task::EvalExpr(expr)),
                             ExprEnum::AddrOf(name) => {
-                                out.push_str(&format!(concat!(
-                                "   // Eval Addr {}\n",
-                                "   ldr x0, ={}\n",
-                                "   add x0, x0, x29\n",
-                                "   str x0, [sp], #-16\n",
-                                ), name, context.base_offset(name)?))
+                                out.push_str(&match target_arch {
+                                    Targets::Aarch64Macos |
+                                    Targets::Aarch64Linux => format!(concat!(
+                                    "   // Eval Addr {}\n",
+                                    "   ldr x0, ={}\n",
+                                    "   add x0, x0, x29\n",
+                                    "   str x0, [sp], #-16\n",
+                                    ), name, context.base_offset(name)?)
+                                })
                             }
                             _ => task_stack.push(Task::EvalExpr(expr))
                         }
                     }
                     Task::EmitAssign => {
-                        out.push_str(concat!(
-                        "   // Assign\n",
-                        "   ldr x0, [sp, #16]! // Lhs\n",
-                        "   ldr x1, [sp, #16] // Rhs\n",
-                        "   str x1, [x0]\n",
-                        ))
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Assign\n",
+                            "   ldr x0, [sp, #16]! // Lhs\n",
+                            "   ldr x1, [sp, #16] // Rhs\n",
+                            "   str x1, [x0]\n",
+                            )
+                        })
                     }
                     Task::EmitEEq => {
-                        out.push_str(concat!(
-                        "   // EEq\n",
-                        "   ldr x0, [sp, #16]!\n",
-                        "   ldr x1, [sp, #16]\n",
-                        "   cmp x0, x1\n",
-                        "   csetm x0, eq\n",
-                        "   str x0, [sp, #16]\n",
-                        ));
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // EEq\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   ldr x1, [sp, #16]\n",
+                            "   cmp x0, x1\n",
+                            "   csetm x0, eq\n",
+                            "   str x0, [sp, #16]\n",
+                            )
+                        })
                     }
                     Task::EmitNEq => {
-                        out.push_str(concat!(
-                        "   // EEq\n",
-                        "   ldr x0, [sp, #16]!\n",
-                        "   ldr x1, [sp, #16]\n",
-                        "   cmp x0, x1\n",
-                        "   csetm x0, ne\n",
-                        "   str x0, [sp, #16]\n",
-                        ));
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // EEq\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   ldr x1, [sp, #16]\n",
+                            "   cmp x0, x1\n",
+                            "   csetm x0, ne\n",
+                            "   str x0, [sp, #16]\n",
+                            )
+                        })
                     }
                     Task::EmitAdd => {
-                        out.push_str(concat!(
-                        "   // Add\n",
-                        "   ldr x0, [sp, #16]!\n",
-                        "   ldr x1, [sp, #16]\n",
-                        "   add x0, x0, x1\n",
-                        "   str x0, [sp, #16]\n",
-                        ));
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Add\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   ldr x1, [sp, #16]\n",
+                            "   add x0, x0, x1\n",
+                            "   str x0, [sp, #16]\n",
+                            )
+                        })
                     }
                     Task::EmitSub => {
-                        out.push_str(concat!(
-                        "   // Sub\n",
-                        "   ldr x0, [sp, #16]!\n",
-                        "   ldr x1, [sp, #16]\n",
-                        "   sub x0, x0, x1\n",
-                        "   str x0, [sp, #16]\n",
-                        ));
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Sub\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   ldr x1, [sp, #16]\n",
+                            "   sub x0, x0, x1\n",
+                            "   str x0, [sp, #16]\n",
+                            )
+                        })
                     }
                     Task::EmitMul => {
-                        out.push_str(concat!(
-                        "   // Mul\n",
-                        "   ldr x0, [sp, #16]!\n",
-                        "   ldr x1, [sp, #16]\n",
-                        "   mul x0, x0, x1\n",
-                        "   str x0, [sp, #16]\n",
-                        ));
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Mul\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   ldr x1, [sp, #16]\n",
+                            "   mul x0, x0, x1\n",
+                            "   str x0, [sp, #16]\n",
+                            )
+                        })
                     }
                     Task::EmitDiv => {
-                        out.push_str(concat!(
-                        "   // Div\n",
-                        "   ldr x0, [sp, #16]!\n",
-                        "   ldr x1, [sp, #16]\n",
-                        "   sdiv x0, x0, x1\n",
-                        "   str x0, [sp, #16]\n",
-                        ));
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Div\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   ldr x1, [sp, #16]\n",
+                            "   sdiv x0, x0, x1\n",
+                            "   str x0, [sp, #16]\n",
+                            )
+                        })
                     }
                     Task::EmitRemainder => {
-                        out.push_str(concat!(
-                        "   // Remainder\n",
-                        "   ldr x0, [sp, #16]!\n",
-                        "   ldr x1, [sp, #16]\n",
-                        "   sdiv x2, x0, x1\n",
-                        "   msub x0, x2, x1, x0\n",
-                        "   str x0, [sp, #16]\n",
-                        ));
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Remainder\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   ldr x1, [sp, #16]\n",
+                            "   sdiv x2, x0, x1\n",
+                            "   msub x0, x2, x1, x0\n",
+                            "   str x0, [sp, #16]\n",
+                            )
+                        });
                     }
                     Task::EmitNot => {
-                        out.push_str(concat!(
-                        "   // Not\n",
-                        "   ldr x0, [sp, #16]\n",
-                        "   mvn x0, x0\n",
-                        "   str x0, [sp, #16]\n",
-                        ))
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Not\n",
+                            "   ldr x0, [sp, #16]\n",
+                            "   mvn x0, x0\n",
+                            "   str x0, [sp, #16]\n",
+                            )
+                        })
                     }
                     Task::EmitDeref => {
-                        out.push_str(concat!(
-                        "   // Deref\n",
-                        "   ldr x0, [sp, #16]\n",
-                        "   ldr x0, [x0]\n",
-                        "   str x0, [sp, #16]\n",
-                        ))
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Deref\n",
+                            "   ldr x0, [sp, #16]\n",
+                            "   ldr x0, [x0]\n",
+                            "   str x0, [sp, #16]\n",
+                            )
+                        })
                     }
                     Task::EmitStartBlock => {
                         context.vars.push(Vec::new());
                         context.stack_ptr.push(0);
-                        out.push_str(concat!(
-                        "   // Start Block\n",
-                        "   stp x29, x30, [sp], #-16\n",
-                        "   mov x29, sp\n",
-                        ))
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Start Block\n",
+                            "   stp x29, x30, [sp], #-16\n",
+                            "   mov x29, sp\n",
+                            )
+                        })
                     }
                     Task::EmitEndBlock => {
                         for var in context.vars.pop().ok_or("No scope found")? {
-                            out.push_str(&format!(concat!(
-                            "   // Drop {}\n",
-                            "   add sp, sp, #16\n",
-                            ), var.name))
+                            out.push_str(&match target_arch {
+                                Targets::Aarch64Macos |
+                                Targets::Aarch64Linux => format!(concat!(
+                                "   // Drop {}\n",
+                                "   add sp, sp, #16\n",
+                                ), var.name)
+                            })
                         }
                         context.stack_ptr.pop();
-                        out.push_str(concat!(
-                        "   // End Block\n",
-                        "   ldp x29, x30, [sp, #16]!\n",
-                        ))
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // End Block\n",
+                            "   ldp x29, x30, [sp, #16]!\n",
+                            )
+                        })
                     }
                     Task::EmitIfStart(id) => {
-                        out.push_str(&format!(concat!(
-                        "   // If Start\n",
-                        "   ldr x0, [sp, #16]!\n",
-                        "   cbnz x0, 1f\n",
-                        "   adrp x0, {}f@PAGE // {}f\n",
-                        "   add x0, x0, {}f@PAGEOFF // :lo12:{}f\n",
-                        "   br x0\n",
-                        "1:\n",
-                        ), id, id, id, id))
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos => format!(concat!(
+                            "   // If Start\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   cbnz x0, 1f\n",
+                            "   adrp x0, {}f@PAGE\n",
+                            "   add x0, x0, {}f@PAGEOFF\n",
+                            "   br x0\n",
+                            "1:\n",
+                            ), id, id),
+                            Targets::Aarch64Linux => format!(concat!(
+                            "   // If Start\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   cbnz x0, 1f\n",
+                            "   adrp x0, {}f\n",
+                            "   add x0, x0, :lo12:{}f\n",
+                            "   br x0\n",
+                            "1:\n",
+                            ), id, id)
+                        })
                     }
                     Task::EmitIfEnd(id) => {
-                        out.push_str(&format!(concat!(
-                        "   // If End\n",
-                        "{}:\n",
-                        ), id))
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => format!(concat!(
+                            "   // If End\n",
+                            "{}:\n",
+                            ), id)
+                        })
                     }
                     Task::EmitWhileStart(id) => {
-                        out.push_str(&format!(concat!(
-                        "   // While Start\n",
-                        "{}:\n",
-                        ), id))
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => format!(concat!(
+                            "   // While Start\n",
+                            "{}:\n",
+                            ), id)
+                        })
                     }
                     Task::EmitWhileEval(id) => {
-                        out.push_str(&format!(concat!(
-                        "   // While Eval\n",
-                        "   ldr x0, [sp, #16]!\n",
-                        "   cbnz x0, 1f\n",
-                        "   adrp x0, {}f@PAGE // {}f\n",
-                        "   add x0, x0, {}f@PAGEOFF // {}f\n",
-                        "   br x0\n",
-                        "1:\n",
-                        ), id, id, id, id))
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos => format!(concat!(
+                            "   // While Eval\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   cbnz x0, 1f\n",
+                            "   adrp x0, {}f@PAGE\n",
+                            "   add x0, x0, {}f@PAGEOFF\n",
+                            "   br x0\n",
+                            "1:\n",
+                            ), id, id),
+                            Targets::Aarch64Linux => format!(concat!(
+                            "   // While Eval\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   cbnz x0, 1f\n",
+                            "   adrp x0, {}f\n",
+                            "   add x0, x0, :lo12:{}f\n",
+                            "   br x0\n",
+                            "1:\n",
+                            ), id, id)
+                        })
                     }
                     Task::EmitWhileEnd(id) => {
-                        out.push_str(&format!(concat!(
-                        "   // While End\n",
-                        "   adrp x0, {}b@PAGE // {}b\n",
-                        "   add x0, x0, {}b@PAGEOFF // {}b\n",
-                        "   br x0\n",
-                        "{}:\n",
-                        ), id, id, id, id, id))
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos => format!(concat!(
+                            "   // While End\n",
+                            "   adrp x0, {}b@PAGE // {}b\n",
+                            "   add x0, x0, {}b@PAGEOFF // {}b\n",
+                            "   br x0\n",
+                            "{}:\n",
+                            ), id, id, id, id, id),
+                            Targets::Aarch64Linux => format!(concat!(
+                            "   // While End\n",
+                            "   adrp x0, {}b\n",
+                            "   add x0, x0, :lo12:{}b\n",
+                            "   br x0\n",
+                            "{}:\n",
+                            ), id, id, id)
+                        })
                     }
                     Task::EmitPopStack => {
-                        out.push_str(concat!(
-                        "   // Pop Stack Val\n",
-                        "   ldr xzr, [sp, #16]!\n",
-                        ))
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Pop Stack Val\n",
+                            "   ldr xzr, [sp, #16]!\n",
+                            )
+                        })
                     }
                     Task::EmitLabel(name) => {
-                        out.push_str(&format!("{name}:\n"))
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => format!("{name}:\n")
+                        })
                     }
                     Task::EmitJumpStart(id) => {
-                        out.push_str(&format!(concat!(
-                        "   // Jump Start\n",
-                        "   adrp x0, {}f@PAGE\n",
-                        "   add x0, x0, {}f@PAGEOFF\n",
-                        "   br x0\n",
-                        ), id, id))
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos => format!(concat!(
+                            "   // Jump Start\n",
+                            "   adrp x0, {}f@PAGE\n",
+                            "   add x0, x0, {}f@PAGEOFF\n",
+                            "   br x0\n",
+                            ), id, id),
+                            Targets::Aarch64Linux => format!(concat!(
+                            "   // Jump Start\n",
+                            "   adrp x0, {}f\n",
+                            "   add x0, x0, :lo12:{}f\n",
+                            "   br x0\n",
+                            ), id, id)
+                        })
                     }
                     Task::EmitJumpEnd(id) => {
                         task_stack.push(Task::EmitLabel(id.to_string()))
                     }
                     Task::EmitFnCall(name, argc) => {
-                        out.push_str(&format!(concat!(
-                        "   // Fn Call\n",
-                        "   adrp x0, {}@PAGE\n",
-                        "   add x0, x0, {}@PAGEOFF\n",
-                        "   str x30, [sp], #-16\n",
-                        "   blr x0\n",
-                        "   ldr x30, [sp, #16]\n",
-                        ), name, name));
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos => format!(concat!(
+                            "   // Fn Call\n",
+                            "   adrp x0, {}@PAGE\n",
+                            "   add x0, x0, {}@PAGEOFF\n",
+                            "   str x30, [sp], #-16\n",
+                            "   blr x0\n",
+                            "   ldr x30, [sp, #16]\n",
+                            ), name, name),
+                            Targets::Aarch64Linux => format!(concat!(
+                            "   // Fn Call\n",
+                            "   adrp x0, {}\n",
+                            "   add x0, x0, :lo12:{}\n",
+                            "   str x30, [sp], #-16\n",
+                            "   blr x0\n",
+                            "   ldr x30, [sp, #16]\n",
+                            ), name, name)
+                        });
                         for _ in 0..argc {
-                            out.push_str("   add sp, sp, #16\n");
+                            out.push_str(match target_arch {
+                                Targets::Aarch64Macos |
+                                Targets::Aarch64Linux => "   add sp, sp, #16\n"
+                            });
                         }
-                        out.push_str("   str x0, [sp], #-16\n");
+                        out.push_str(match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => "   str x0, [sp], #-16\n"
+                        });
                     }
                     Task::EmitLoadArg(name, id) => {
-                        out.push_str(&format!(concat!(
-                        "   // Load Arg {}\n",
-                        "   ldr x0, [x29, #{}]\n",
-                        "   str x0, [sp], #-16\n",
-                        ), name, (id + 2)*16));
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => format!(concat!(
+                            "   // Load Arg {}\n",
+                            "   ldr x0, [x29, #{}]\n",
+                            "   str x0, [sp], #-16\n",
+                            ), name, (id + 2) * 16)
+                        });
 
                         context.vars.last_mut().ok_or("No scope found")?.push(StackVal { name, base_offset: -(*context.stack_ptr.last().ok_or("No stack found")? as isize) });
                         *(context.stack_ptr.last_mut().ok_or("No stack found")?) += 16;
                     }
                     Task::EmitReturn => {
-                        out.push_str(concat!(
-                        "   // Result\n",
-                        "   ldr x0, [sp, #16]!\n",
-                        ));
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Result\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            )
+                        });
                         for var in context.vars.pop().ok_or("No scope found")? {
-                            out.push_str(&format!(concat!(
-                            "   // Drop {}\n",
-                            "   add sp, sp, #16\n",
-                            ), var.name))
+                            out.push_str(&match target_arch {
+                                Targets::Aarch64Macos |
+                                Targets::Aarch64Linux => format!(concat!(
+                                "   // Drop {}\n",
+                                "   add sp, sp, #16\n",
+                                ), var.name)
+                            })
                         };
                         context.stack_ptr.pop();
-                        out.push_str(concat!(
-                        "   // Return\n",
-                        "   ldp x29, x30, [sp, #16]!\n",
-                        "   ret\n",
-                        ))
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Return\n",
+                            "   ldp x29, x30, [sp, #16]!\n",
+                            "   ret\n",
+                            )
+                        })
                     }
                     Task::EmitFnStart => {
                         context.vars.push(Vec::new());
                         context.stack_ptr.push(0);
-                        out.push_str(concat!(
-                        "   // Fn Start\n",
-                        "   stp x29, x30, [sp], #-16\n",
-                        "   mov x29, sp\n",
-                        ))
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Fn Start\n",
+                            "   stp x29, x30, [sp], #-16\n",
+                            "   mov x29, sp\n",
+                            )
+                        })
                     }
                     Task::EmitFnEnd => {
-                        out.push_str(concat!(
-                        "   // No Result\n",
-                        "   eor x0, x0, x0\n",
-                        ));
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // No Result\n",
+                            "   eor x0, x0, x0\n",
+                            )
+                        });
                         for var in context.vars.pop().ok_or("No scope found")? {
-                            out.push_str(&format!(concat!(
-                            "   // Drop {}\n",
-                            "   add sp, sp, #16\n",
-                            ), var.name))
+                            out.push_str(&match target_arch {
+                                Targets::Aarch64Macos |
+                                Targets::Aarch64Linux => format!(concat!(
+                                "   // Drop {}\n",
+                                "   add sp, sp, #16\n",
+                                ), var.name)
+                            })
                         };
                         context.stack_ptr.pop();
-                        out.push_str(concat!(
-                        "   // Return\n",
-                        "   ldp x29, x30, [sp, #16]!\n",
-                        "   ret\n",
-                        ))
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Return\n",
+                            "   ldp x29, x30, [sp, #16]!\n",
+                            "   ret\n",
+                            )
+                        })
                     }
                 }
             }
@@ -1239,12 +1430,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut output = None;
     let mut debug = false;
     let mut main = true;
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    let mut target = assembler::Targets::Aarch64Macos;
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    let mut target = assembler::Targets::Aarch64Linux;
 
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "-o" => output = Some(std::path::PathBuf::from(args.next().ok_or::<Box<dyn std::error::Error>>("Expected output path".into())?)),
             "-d" => debug = true,
             "-no_main" => main = false,
+            "-target" => target = {
+                let Some(next) = args.next() else {
+                    return Err("Expected target (eg. aarch64-macos)".into())
+                };
+                match next.to_lowercase().as_str() {
+                    "aarch64-macos" => assembler::Targets::Aarch64Macos,
+                    "aarch64-linux" => assembler::Targets::Aarch64Linux,
+                    _ => return Err(format!("{} is not a valid target architecture", next).into())
+                }
+            },
             "--" => {
                 break
             }
@@ -1265,7 +1470,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if debug { println!("tree {filename}:\n{:#?}", treed.stmts) }
 
     let asser = assembler::Assembler::new(&treed);
-    let assed = asser.assemble(if main { assembler::FuncType::Extern("_main") } else { assembler::FuncType::None })?;
+    let assed = asser.assemble(target, if main { match target {
+        assembler::Targets::Aarch64Macos => assembler::FuncType::Extern("_main"),
+        assembler::Targets::Aarch64Linux => assembler::FuncType::Extern("_start"),
+    } } else { assembler::FuncType::None })?;
     if debug { println!("assembly {filename}:\n{assed}") }
 
     let temp_asm_file = std::env::temp_dir().join(std::path::PathBuf::from(filepath.file_name().unwrap()).with_extension("s"));
