@@ -7,6 +7,14 @@ mod lexer {
         Let,
         EEq,
         NEq,
+        MThan,
+        LThan,
+        Or,
+        And,
+        BOr,
+        BXor,
+        SLeft,
+        SRight,
         Eq,
         Add,
         Sub,
@@ -105,6 +113,15 @@ mod lexer {
                         match c {
                             c if c.is_whitespace() => {}
                             ';' => out.push(LexerToken { pos, token: LexerTokenEnum::Semi }),
+                            '/' => {
+                                if '/' == *(chars.get(i - 1).ok_or("Unexpected '/' at beginning of file")?) {
+                                    println!("//");
+                                    while let Some(..) = chars.get(i + 1) {
+                                        i += 1;
+                                        if chars[i] == '\n' { break; }
+                                    }
+                                }
+                            }
                             '=' => match out.last() {
                                 Some(LexerToken {
                                          token:
@@ -142,11 +159,41 @@ mod lexer {
                                 }
                                 _ => out.push(LexerToken { pos, token: LexerTokenEnum::Eq })
                             },
+                            '>' => {
+                                if let Some(LexerToken { token: LexerTokenEnum::MThan, .. }) = out.last() {
+                                    let pos = out.pop().unwrap().pos;
+                                    out.push(LexerToken { pos, token: LexerTokenEnum::SRight })
+                                } else {
+                                    out.push(LexerToken { pos, token: LexerTokenEnum::MThan })
+                                }
+                            },
+                            '<' => if let Some(LexerToken { token: LexerTokenEnum::LThan, .. }) = out.last() {
+                                let pos = out.pop().unwrap().pos;
+                                out.push(LexerToken { pos, token: LexerTokenEnum::SLeft })
+                            } else {
+                                out.push(LexerToken { pos, token: LexerTokenEnum::LThan })
+                            }
+                            '|' => {
+                                if let Some(LexerToken { token: LexerTokenEnum::BOr, .. }) = out.last() {
+                                    let pos = out.pop().unwrap().pos;
+                                    out.push(LexerToken { pos, token: LexerTokenEnum::Or })
+                                } else {
+                                    out.push(LexerToken { pos, token: LexerTokenEnum::BOr })
+                                }
+                            },
+                            '^' => out.push(LexerToken { pos, token: LexerTokenEnum::BXor }),
                             '+' => out.push(LexerToken { pos, token: LexerTokenEnum::Add }),
                             '-' => out.push(LexerToken { pos, token: LexerTokenEnum::Sub }),
                             '*' => out.push(LexerToken { pos, token: LexerTokenEnum::Mul }),
                             '!' => out.push(LexerToken { pos, token: LexerTokenEnum::Not }),
-                            '&' => out.push(LexerToken { pos, token: LexerTokenEnum::Ampersand }),
+                            '&' => {
+                                if let Some(LexerToken { token: LexerTokenEnum::Ampersand, .. }) = out.last() {
+                                    let pos = out.pop().unwrap().pos;
+                                    out.push(LexerToken { pos, token: LexerTokenEnum::And })
+                                } else {
+                                    out.push(LexerToken { pos, token: LexerTokenEnum::Ampersand })
+                                }
+                            },
                             '/' => out.push(LexerToken { pos, token: LexerTokenEnum::Div }),
                             '%' => out.push(LexerToken { pos, token: LexerTokenEnum::Remainder }),
                             '(' => out.push(LexerToken { pos, token: LexerTokenEnum::LeftPar }),
@@ -173,6 +220,15 @@ mod parser {
 
     #[derive(Debug, Copy, Clone)]
     enum OpEnum {
+        MThan,
+        LThan,
+        BOr,
+        BAnd,
+        BXor,
+        Or,
+        And,
+        SLeft,
+        SRight,
         Eq,
         Add,
         PEq,
@@ -195,10 +251,11 @@ mod parser {
     impl OpEnum {
         pub fn left_precedence(&self) -> usize {
             match self {
-                Self::Add | Self::Sub => 3,
-                Self::Mul | Self::Div | Self::Remainder => 4,
-                Self::EEq | Self::NEq => 1,
-                Self::LeftPar | Self::Deref | Self::AddrOf | Self::FnCall | Self::Not => 0,
+                Self::Add | Self::Sub | Self::BOr | Self::BAnd | Self::BXor => 3,
+                Self::Mul | Self::Div | Self::Remainder | Self::SLeft | Self::SRight => 4,
+                Self::EEq | Self::NEq | Self::MThan | Self::LThan => 2,
+                Self::Or | Self::And => 1,
+                Self::LeftPar | Self::Deref | Self::AddrOf | Self::FnCall | Self::Not  => 0,
                 Self::Eq | Self::PEq | Self::SEq | Self::MEq | Self::DEq => 5,
             }
         }
@@ -222,12 +279,21 @@ mod parser {
         AddrOf(String),
         FnCall(String, Vec<Expr>),
         Assign { lhs: Box<Expr>, rhs: Box<Expr> },
+        BOr { lhs: Box<Expr>, rhs: Box<Expr> },
+        BAnd { lhs: Box<Expr>, rhs: Box<Expr> },
+        BXor { lhs: Box<Expr>, rhs: Box<Expr> },
+        Or { lhs: Box<Expr>, rhs: Box<Expr> },
+        And { lhs: Box<Expr>, rhs: Box<Expr> },
+        SLeft { lhs: Box<Expr>, rhs: Box<Expr> },
+        SRight { lhs: Box<Expr>, rhs: Box<Expr> },
         Add { lhs: Box<Expr>, rhs: Box<Expr> },
         Sub { lhs: Box<Expr>, rhs: Box<Expr> },
         Mul { lhs: Box<Expr>, rhs: Box<Expr> },
         Div { lhs: Box<Expr>, rhs: Box<Expr> },
         EEq { lhs: Box<Expr>, rhs: Box<Expr> },
         NEq { lhs: Box<Expr>, rhs: Box<Expr> },
+        MThan { lhs: Box<Expr>, rhs: Box<Expr> },
+        LThan { lhs: Box<Expr>, rhs: Box<Expr> },
         Remainder { lhs: Box<Expr>, rhs: Box<Expr> },
     }
 
@@ -282,7 +348,7 @@ mod parser {
                 operations.pop();
 
                 match op {
-                    OpEnum::LeftPar | OpEnum::FnCall => unreachable!(),
+                    OpEnum::LeftPar | OpEnum::FnCall => return Err(format!("Reached suppossedly unreachable code: {op:?}")),
                     OpEnum::Eq | OpEnum::PEq | OpEnum::SEq | OpEnum::MEq | OpEnum::DEq => {
                         let Some(expr) = operands.pop() else {
                             return Err("Expected expression, found nothing".to_string())
@@ -357,6 +423,15 @@ mod parser {
                     OpEnum::Div |
                     OpEnum::EEq |
                     OpEnum::NEq |
+                    OpEnum::BOr |
+                    OpEnum::BAnd |
+                    OpEnum::BXor |
+                    OpEnum::Or |
+                    OpEnum::And |
+                    OpEnum::SLeft |
+                    OpEnum::SRight |
+                    OpEnum::MThan |
+                    OpEnum::LThan |
                     OpEnum::Remainder => {
                         let (Some(rhs), Some(lhs)) = (operands.pop(), operands.pop()) else {
                             return Err("Expected expression, found nothing".to_string())
@@ -370,6 +445,15 @@ mod parser {
                             OpEnum::Div => ExprEnum::Div { lhs, rhs },
                             OpEnum::EEq => ExprEnum::EEq { lhs, rhs },
                             OpEnum::NEq => ExprEnum::NEq { lhs, rhs },
+                            OpEnum::BOr => ExprEnum::BOr { lhs, rhs },
+                            OpEnum::BAnd => ExprEnum::BAnd { lhs, rhs },
+                            OpEnum::BXor => ExprEnum::BXor { lhs, rhs },
+                            OpEnum::And => ExprEnum::And { lhs, rhs },
+                            OpEnum::Or => ExprEnum::Or { lhs, rhs },
+                            OpEnum::SLeft => ExprEnum::SLeft { lhs, rhs },
+                            OpEnum::SRight => ExprEnum::SRight { lhs, rhs },
+                            OpEnum::MThan => ExprEnum::MThan { lhs, rhs },
+                            OpEnum::LThan => ExprEnum::LThan { lhs, rhs },
                             OpEnum::Remainder => ExprEnum::Remainder { lhs, rhs },
                             _ => unreachable!(),
                         };
@@ -516,6 +600,15 @@ mod parser {
                                 LexerTokenEnum::DEq => OpEnum::DEq,
                                 LexerTokenEnum::EEq => OpEnum::EEq,
                                 LexerTokenEnum::NEq => OpEnum::NEq,
+                                LexerTokenEnum::BOr => OpEnum::BOr,
+                                LexerTokenEnum::Ampersand => OpEnum::BAnd,
+                                LexerTokenEnum::BXor => OpEnum::BXor,
+                                LexerTokenEnum::Or => OpEnum::Or,
+                                LexerTokenEnum::And => OpEnum::And,
+                                LexerTokenEnum::MThan => OpEnum::MThan,
+                                LexerTokenEnum::LThan => OpEnum::LThan,
+                                LexerTokenEnum::SLeft => OpEnum::SLeft,
+                                LexerTokenEnum::SRight => OpEnum::SRight,
                                 LexerTokenEnum::Add => OpEnum::Add,
                                 LexerTokenEnum::Sub => OpEnum::Sub,
                                 LexerTokenEnum::Mul => OpEnum::Mul,
@@ -689,6 +782,15 @@ mod assembler {
         EmitNot,
         EmitEEq,
         EmitNEq,
+        EmitMThan,
+        EmitLThan,
+        EmitBOr,
+        EmitBAnd,
+        EmitBXor,
+        EmitOr,
+        EmitAnd,
+        EmitSLeft,
+        EmitSRight,
         EmitRemainder,
         EmitStartBlock,
         EmitEndBlock,
@@ -939,6 +1041,51 @@ mod assembler {
                             task_stack.push(Task::EvalExpr(lhs));
                             task_stack.push(Task::EvalExpr(rhs));
                         }
+                        ExprEnum::MThan { lhs, rhs } => {
+                            task_stack.push(Task::EmitMThan);
+                            task_stack.push(Task::EvalExpr(lhs));
+                            task_stack.push(Task::EvalExpr(rhs));
+                        }
+                        ExprEnum::LThan { lhs, rhs } => {
+                            task_stack.push(Task::EmitLThan);
+                            task_stack.push(Task::EvalExpr(lhs));
+                            task_stack.push(Task::EvalExpr(rhs));
+                        }
+                        ExprEnum::SLeft { lhs, rhs } => {
+                            task_stack.push(Task::EmitSLeft);
+                            task_stack.push(Task::EvalExpr(lhs));
+                            task_stack.push(Task::EvalExpr(rhs));
+                        }
+                        ExprEnum::SRight { lhs, rhs } => {
+                            task_stack.push(Task::EmitSRight);
+                            task_stack.push(Task::EvalExpr(lhs));
+                            task_stack.push(Task::EvalExpr(rhs));
+                        }
+                        ExprEnum::BOr { lhs, rhs } => {
+                            task_stack.push(Task::EmitBOr);
+                            task_stack.push(Task::EvalExpr(lhs));
+                            task_stack.push(Task::EvalExpr(rhs));
+                        }
+                        ExprEnum::BAnd { lhs, rhs } => {
+                            task_stack.push(Task::EmitBAnd);
+                            task_stack.push(Task::EvalExpr(lhs));
+                            task_stack.push(Task::EvalExpr(rhs));
+                        }
+                        ExprEnum::BXor { lhs, rhs } => {
+                            task_stack.push(Task::EmitBXor);
+                            task_stack.push(Task::EvalExpr(lhs));
+                            task_stack.push(Task::EvalExpr(rhs));
+                        }
+                        ExprEnum::Or { lhs, rhs } => {
+                            task_stack.push(Task::EmitOr);
+                            task_stack.push(Task::EvalExpr(lhs));
+                            task_stack.push(Task::EvalExpr(rhs));
+                        }
+                        ExprEnum::And { lhs, rhs } => {
+                            task_stack.push(Task::EmitAnd);
+                            task_stack.push(Task::EvalExpr(lhs));
+                            task_stack.push(Task::EvalExpr(rhs));
+                        }
                         ExprEnum::Add { lhs, rhs } => {
                             task_stack.push(Task::EmitAdd);
                             task_stack.push(Task::EvalExpr(lhs));
@@ -1071,6 +1218,120 @@ mod assembler {
                             "   ldr x1, [sp, #16]\n",
                             "   cmp x0, x1\n",
                             "   csetm x0, ne\n",
+                            "   str x0, [sp, #16]\n",
+                            )
+                        })
+                    }
+                    Task::EmitOr => {
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Or\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   ldr x1, [sp, #16]\n",
+                            "   orr  x0, x0, x1\n",
+                            "   cmp x0, #0\n",
+                            "   csetm x0, ne\n",
+                            "   str x0, [sp, #16]\n",
+                            )
+                        })
+                    }
+                    Task::EmitAnd => {
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // And\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   ldr x1, [sp, #16]\n",
+                            "   cmp   x0, #0\n",
+                            "   ccmp  x1, #0, #4, ne\n",
+                            "   csetm x0, ne\n",
+                            "   str x0, [sp, #16]\n",
+                            )
+                        })
+                    }
+                    Task::EmitMThan => {
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // EEq\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   ldr x1, [sp, #16]\n",
+                            "   cmp x0, x1\n",
+                            "   csetm x0, gt\n",
+                            "   str x0, [sp, #16]\n",
+                            )
+                        })
+                    }
+                    Task::EmitLThan => {
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // EEq\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   ldr x1, [sp, #16]\n",
+                            "   cmp x0, x1\n",
+                            "   csetm x0, lt\n",
+                            "   str x0, [sp, #16]\n",
+                            )
+                        })
+                    }
+                    Task::EmitSLeft => {
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Shift Left\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   ldr x1, [sp, #16]\n",
+                            "   lsl x0, x0, x1\n",
+                            "   str x0, [sp, #16]\n",
+                            )
+                        })
+                    }
+                    Task::EmitSRight => {
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Shift Left\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   ldr x1, [sp, #16]\n",
+                            "   lsr x0, x0, x1\n",
+                            "   str x0, [sp, #16]\n",
+                            )
+                        })
+                    }
+                    Task::EmitBOr => {
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Shift Left\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   ldr x1, [sp, #16]\n",
+                            "   orr x0, x0, x1\n",
+                            "   str x0, [sp, #16]\n",
+                            )
+                        })
+                    }
+                    Task::EmitBAnd => {
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Shift Left\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   ldr x1, [sp, #16]\n",
+                            "   and x0, x0, x1\n",
+                            "   str x0, [sp, #16]\n",
+                            )
+                        })
+                    }
+                    Task::EmitBXor => {
+                        out.push_str(&match target_arch {
+                            Targets::Aarch64Macos |
+                            Targets::Aarch64Linux => concat!(
+                            "   // Shift Left\n",
+                            "   ldr x0, [sp, #16]!\n",
+                            "   ldr x1, [sp, #16]\n",
+                            "   eor x0, x0, x1\n",
                             "   str x0, [sp, #16]\n",
                             )
                         })
@@ -1311,7 +1572,7 @@ mod assembler {
                             "   add x0, x0, {}@PAGEOFF\n",
                             "   str x30, [sp], #-16\n",
                             "   blr x0\n",
-                            "   ldr x30, [sp, #16]\n",
+                            "   ldr x30, [sp, #16]!\n",
                             ), name, name),
                             Targets::Aarch64Linux => format!(concat!(
                             "   // Fn Call\n",
@@ -1319,7 +1580,7 @@ mod assembler {
                             "   add x0, x0, :lo12:{}\n",
                             "   str x30, [sp], #-16\n",
                             "   blr x0\n",
-                            "   ldr x30, [sp, #16]\n",
+                            "   ldr x30, [sp, #16]!\n",
                             ), name, name)
                         });
                         for _ in 0..argc {
@@ -1421,12 +1682,9 @@ mod assembler {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args();
+    args.next();
 
-    let filename = {
-        _ = args.next();
-        args.next()
-    }.ok_or("No filepath passed")?;
-
+    let mut filename = args.next().ok_or("Expected source file path as first argument")?;
     let mut output = None;
     let mut debug = false;
     let mut main = true;
@@ -1453,7 +1711,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--" => {
                 break
             }
-            f => return Err(format!("Is not a flag: {f:?}").into())
+            _ => return Err(format!("Invalid flag {flag:?}").into())
         }
     }
 
